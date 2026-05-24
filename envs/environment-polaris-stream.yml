@@ -21,16 +21,26 @@ dependencies:
   - diaspora-stream-api
   - diaspora-stream-octopus
 
-  # Workflow services. mongodb-server is omitted: the conda-forge build
-  # pins old openssl/icu that conflicts with mochi-margo's libuuid/libxml2.
-  # Use an external mongod or skip db features. pymongo (client) ships via
-  # pip from pyproject.toml.
+  # Workflow services. mongodb (the daemon ships as `mongodb` on
+  # conda-forge, not `mongodb-server`) is omitted: every 6.0.x build pins
+  # an icu range that conflicts with mochi-margo's libxml2-16 -> icu>=75.
+  # Install it in a sibling env and prepend its bin/ to PATH at run time:
+  #   conda create -y --prefix ~/conda-envs/mongo \
+  #       --override-channels -c conda-forge 'mongodb=6.0.*'
+  # pymongo (client) ships via pip from pyproject.toml.
   - redis-server==7.*
 
   # Tools to work with crystalline and molecular data. openbabel is omitted
   # for the same openssl/icu reason; openbabel-wheel ships via pip.
   - conda-forge::chargemol
   - conda-forge::raspa2
+
+  # Simulation runtimes used by run_parallel_workflow.py. nompi LAMMPS
+  # because the workflow drives one shell per MD task; mpich-flavoured
+  # cp2k is the only conda-forge build but its mpiexec is unused under
+  # LocalConfig (cp2k_shell.psmp is invoked directly).
+  - conda-forge::lammps=2024.08.29=*cpu*nompi*
+  - conda-forge::cp2k
 
   - pip
   - pip:

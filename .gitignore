@@ -167,5 +167,15 @@ logs/
 # MOFA project related
 run
 
+# Per-run artifacts dropped in the project root by the launcher scripts
+core.*
+dump.rdb
+redis.log
+stream/
+mofka.flock.json
+
+# Large model weights fetched by input-files/mace/get-macemp-0a.sh
+input-files/mace/mace-mp0_medium
+
 # Claude Code
 .claude/

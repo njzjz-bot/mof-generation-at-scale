@@ -9,6 +9,7 @@ from pathlib import Path
 import logging
 import hashlib
 import json
+import os
 import sys
 
 from colmena.queue.redis import RedisQueues
@@ -88,6 +89,12 @@ if __name__ == "__main__":
     group.add_argument('--dft-fraction', default=0.1, type=float, help='Fraction of workers devoted to DFT tasks')
     group.add_argument('--redis-host', default=node(), help='Host for the Redis server')
     group.add_argument('--proxy-threshold', default=10000, type=int, help='Size threshold to use proxystore for data (bytes)')
+    group.add_argument('--stream-engine', default='files', choices=['files', 'mofka', 'octopus'],
+                       help='DiasporaQueues backend. "files" needs no setup; "mofka" needs --mofka-group-file '
+                            'pointing at a bedrock daemon (see envs/polaris-stream.md §4); "octopus" needs '
+                            'cached Globus tokens (see envs/polaris-stream.md §5).')
+    group.add_argument('--mofka-group-file', default=None,
+                       help='Path to mofka.flock.json — required when --stream-engine=mofka.')
 
     group = parser.add_argument_group(title='Selector Settings', description='Control how simulation tasks are selected')
     group.add_argument('--md-new-fraction', default=0.5, help='How frequently to start MD on a new MOF')
@@ -110,10 +117,17 @@ if __name__ == "__main__":
     store = Store(name='redis', connector=RedisConnector(hostname=args.redis_host, port=6379), metrics=True)
     register_store(store)
 
-    # Configure to a use Redis queue, which allows streaming results form other nodes
+    # Configure the streaming queues. Backend is chosen by --stream-engine;
+    # mofka also needs a path to the bedrock daemon's flock file.
+    stream_conf = {"region": "us-east-1", "auto_offset_reset": "earliest", "root_path": "stream"}
+    if args.stream_engine == 'mofka':
+        if not args.mofka_group_file:
+            parser.error('--mofka-group-file is required when --stream-engine=mofka')
+        stream_conf['group_file'] = args.mofka_group_file
     queues = DiasporaQueues(
         topics=['generation', 'lammps', 'cp2k', 'training', 'assembly'],
-        stream_engine = "files"
+        stream_engine=args.stream_engine,
+        stream_conf=stream_conf,
     )
 
     # queues = RedisQueues(
@@ -146,8 +160,19 @@ if __name__ == "__main__":
     # Launch MongoDB as a subprocess
     mongo_dir = run_dir / 'db'
     mongo_dir.mkdir(parents=True)
+    # mongod sizes its internal thread pools by _SC_NPROCESSORS_ONLN.
+    # Pinning to a small CPU set shrinks the per-pool worker counts so
+    # the workflow fits inside Polaris's 256-PID login-node cgroup cap
+    # (compute-node cgroups are larger but the same knob is still useful
+    # because the pools default to dozens of idle threads). ttlMonitor is
+    # disabled because our runs are ephemeral. Override the CPU set with
+    # `MONGO_CPU_SET=0-3 …` if you need a busier mongod.
+    mongo_cpus = os.environ.get('MONGO_CPU_SET', '0-1')
     mongo_proc = Popen(
-        f'mongod --wiredTigerCacheSizeGB 4 --dbpath {mongo_dir.absolute()} --logpath {(run_dir / "mongo.log").absolute()}'.split(),
+        f'taskset -c {mongo_cpus} mongod --wiredTigerCacheSizeGB 4 '
+        f'--setParameter ttlMonitorEnabled=false '
+        f'--dbpath {mongo_dir.absolute()} '
+        f'--logpath {(run_dir / "mongo.log").absolute()}'.split(),
         stderr=(run_dir / 'mongo.err').open('w')
     )
     mongo_client = MongoClient()

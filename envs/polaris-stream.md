@@ -252,7 +252,76 @@ producer/consumer still holding handles to the topic.
 
 ---
 
-## 8. Known issues
+## 8. Run [run_parallel_workflow.py](../run_parallel_workflow.py) via the launcher scripts
+
+Two launchers bundle the workflow's prerequisites (thread caps,
+`LD_PRELOAD`, mongod-on-PATH, redis, optional bedrock auto-spawn,
+scratch cleanup):
+
+- [run-mofa-stream-local.sh](../run-mofa-stream-local.sh) — login-node
+  smoke. Pins `MONGO_CPU_SET=0` so mongod's internal thread pools stay
+  small. Still likely to fail on the §0 256-PID cap if you have a
+  VSCode-remote session running (it eats ~190 of the 256 by itself);
+  use a bare SSH session if you need this to complete.
+- [run-mofa-stream-pbs.sh](../run-mofa-stream-pbs.sh) — compute-node
+  submission. Pins `MONGO_CPU_SET=0-3`. Edit `#PBS -A` for your
+  allocation. **Validated end-to-end** on a compute node with the
+  mofka backend (PBS job 7167971): six bedrock-mediated task
+  round-trips, zero `Traceback` / `TimeoutException` /
+  `ABT_ERR_INV_XSTREAM`, task server alive for the full 30 min cap.
+
+### Launch matrix
+
+| Backend | Login | Compute (PBS) |
+|---|---|---|
+| `files` (per-topic on-disk logs, no daemon) | `./run-mofa-stream-local.sh` | `qsub -A <project> run-mofa-stream-pbs.sh` |
+| `mofka` (bedrock auto-spawned at `ofi+tcp://<ip>`, see §4) | `STREAM_ENGINE=mofka ./run-mofa-stream-local.sh` | `qsub -A <project> -v PBS_STREAM_ENGINE=mofka run-mofa-stream-pbs.sh` |
+| `octopus` (AWS MSK via cached Globus tokens, see §5) | `STREAM_ENGINE=octopus ./run-mofa-stream-local.sh` | `qsub -A <project> -v PBS_STREAM_ENGINE=octopus run-mofa-stream-pbs.sh` |
+
+The PBS launcher reads `PBS_STREAM_ENGINE` first, then `STREAM_ENGINE`.
+Use the PBS-prefixed form when submitting because the launcher's
+`#!/bin/bash -le` re-sources `.bash_profile` *after* PBS sets `-v`
+vars, which otherwise clobbers any `STREAM_ENGINE` that users with
+octopus-defaulted profiles pass through `qsub -v`.
+
+Set `MOFKA_GROUP_FILE=/path/to/mofka.flock.json` to skip the auto-spawn
+and reuse an external bedrock. `octopus` requires `~/.diaspora/storage.db`
+to be populated first via §5's `smoke_octopus.py`.
+
+### How `mofka` mode is wired (mofa/diaspora.py)
+
+mochi-mofka uses Argobots under thallium: every Driver/topic/producer/
+consumer call must come from the Python thread that constructed the
+Driver, or it aborts with `ABT_ERR_INV_XSTREAM`. The implementation
+addresses this with four cooperating pieces:
+
+1. Bedrock bound to `ofi+tcp://<host_ip>` (not `na+sm`) so the
+   parsl-forked task-server child can reopen its own Driver without
+   contending on a `/dev/shm` segment keyed by margo address.
+2. Yokan `database = {type: "map"}` for the master + metadata providers
+   (mofkactl's `leveldb`/`unqlite` defaults reject the `put_direct`
+   mode mofka 0.8.2 uses for `create_topic`).
+3. A `_MofkaDispatcher` thread owns the Driver. ~11 MOFAThinker agent
+   threads + the parsl-forked task server submit push/pull operations
+   through a `queue.Queue`.
+4. `os.register_at_fork(after_in_child=…)` drops the inherited
+   dispatcher in the child; lazy `connect()` rebuilds it on first use
+   so each process starts its own Argobots state post-fork.
+
+Two implementation details worth knowing about:
+
+- The mofka send path skips `producer.flush()` because mofka 0.8.2's
+  `flush().wait()` always blocks the full timeout even with nothing
+  batched. `push().wait()` returns on broker ack; that's enough. The
+  files / octopus paths keep `flush()`.
+- `_get_message(timeout=None)` polls forever (1 s granularity); finite
+  `timeout` is a hard deadline. Colmena's `BaseTaskServer` interprets
+  `TimeoutException` from `get_task(None)` as a kill signal, so a hard
+  budget on `None` shuts the server down after one task.
+
+---
+
+## 9. Known issues
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -265,4 +334,9 @@ producer/consumer still holding handles to the topic.
 | `SyntaxError: future feature annotations is not defined` when running `mofkactl` directly | bash wrapper resolves to system python 3.6 | `python -m mochi.mofka.mofkactl …` |
 | `No ABT-IO provider provided or found in server` from `add_default_partition` (mofka 0.9+) | `add_default_partition` now requires an abt-io provider and a `partition_config` path | `mofa.diaspora.DiasporaQueues` calls `add_memory_partition` instead — works against the minimal bedrock config and is appropriate for ephemeral test data |
 | `mochi-yokan requires libuuid >=2.42` conflicts with `diaspora-stream-octopus requires util-linux >=2.41.3,<2.42` during `conda env create` (mochi-conda-packages ≥ 2026-04-27) | upstream rebuilt yokan against newer libuuid but did not rebuild octopus — the two no longer co-install | §1 pins `TAG=2026-03-30`; revisit when a release bumps `util-linux` in `diaspora-stream-octopus` |
-| `Yokan error: Invalid mode` / bedrock logs `yk_put_direct_ult:132: mode not supported by database` on `create_topic` (mochi-conda-packages 2026-03-17 build) | mofka 0.8.2 in that build calls `put_direct` with a mode the bundled yokan 0.9.1 backends reject | use `TAG=2026-03-30` — same versions but rebuilt; the runtime regression is gone |
+| `Yokan error: Invalid mode` / bedrock logs `yk_put_direct_ult:132: mode not supported by database` on `create_topic` | mofkactl emits `leveldb` (master) and `unqlite` (metadata) yokan backends; both reject the `put_direct` mode mofka 0.8.2 uses. Affects `TAG=2026-03-30` builds too despite earlier doc claims to the contrary. | Patch the bedrock config to use `{"type": "map", "config": {}}` for both yokan providers (upstream `configure-mofka.sh` does the same; `rocksdb` also works if you need persistence). The launcher scripts apply this swap automatically. |
+| `mofka` mode hangs `run_parallel_workflow.py` mid-agent-startup (agents log `started`, bedrock log shows daemon-startup line only) | mochi-mofka uses Argobots / thallium; any Driver/topic/producer/consumer call from a pthread other than the one which constructed the `Driver` aborts with `ABT_ERR_INV_XSTREAM`. The colmena agent threads run on different pthreads from the one that built the Driver, so the very first call from an agent thread deadlocks in thallium without producing any bedrock-visible RPC. | Fixed in `mofa/diaspora.py`: a dedicated `MofkaDispatcher` thread owns the Driver, and every push/pull is funnelled through it. See §8. |
+| `RuntimeError: ABT_xstream_self(&es) returned ABT_ERR_INV_XSTREAM (Invalid ES) in .../thallium/xstream.hpp:493` from `topic.producer(...)` or `topic.consumer(...)` | Same Argobots ES-affinity bug as the row above, but called out separately because the failure surfaces synchronously instead of as a hang | Route the call through the `MofkaDispatcher`. Don't call diaspora-stream Driver/topic/producer/consumer methods from a pthread that didn't build the Driver. |
+| `producer.flush().wait(timeout_ms=X)` always blocks the full X ms even on an empty queue | mofka 0.8.2 / diaspora-stream-api bug — flush futures don't resolve early | Skip the per-message flush; rely on `push().wait()` (the broker ack already happened). Flush once at shutdown if persistence is needed. |
+| Parsl task server shuts down after exactly one task; the workflow then sits idle while parsl drains the in-flight task | Colmena's `BaseTaskServer.listen_and_launch` catches `TimeoutException` from `queues.get_task(timeout)` as a kill signal. The mofka `_get_message` previously imposed a 60 s budget even when callers passed `timeout=None` (which colmena uses to mean "block forever"). | `mofa.diaspora.DiasporaQueues._get_message` now treats `timeout=None` as "poll forever, never raise"; only a finite `timeout` becomes a deadline. See §8. |
+| `qsub -v STREAM_ENGINE=mofka run-mofa-stream-pbs.sh` runs the workflow under the wrong backend (e.g. `octopus`) | The launcher's shebang is `#!/bin/bash -le`; the login shell sources `.bash_profile` *after* PBS sets `-v` vars, and `.bash_profile` re-exports `STREAM_ENGINE` for octopus users. | Use `qsub -v PBS_STREAM_ENGINE=mofka …`; the launcher reads `PBS_STREAM_ENGINE` first and `STREAM_ENGINE` only as a secondary fallback. |
