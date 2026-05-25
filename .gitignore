@@ -173,6 +173,9 @@ dump.rdb
 redis.log
 stream/
 mofka.flock.json
+run-logs/
+mofa-stream-smoke.o*
+mofa-stream-smoke.e*
 
 # Large model weights fetched by input-files/mace/get-macemp-0a.sh
 input-files/mace/mace-mp0_medium

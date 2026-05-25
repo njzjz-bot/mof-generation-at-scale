@@ -1,24 +1,56 @@
 """Diaspora Stream implementation of ColmenaQueues.
 
-Run as an end-to-end Colmena round-trip (send_inputs / get_task / send_result
-/ get_result on each of generation, lammps, cp2k, training, assembly). Mofka
-needs a local bedrock daemon (see envs/polaris-stream.md section 4); octopus
-uses cached Globus tokens at ~/.diaspora/storage.db (GlobusClient().create_key()
-mints fresh AWS creds and bootstrap servers at runtime — no AWS_* or bootstrap
-env vars need to be pre-set).
+Supports three backends via ``stream_engine``:
+
+- ``files`` — on-disk per-topic logs, no daemon. Default; pthread-safe.
+- ``octopus`` — AWS MSK Kafka via Globus tokens at ``~/.diaspora/storage.db``;
+  pthread-safe through librdkafka.
+- ``mofka`` — mochi-mofka via a local bedrock daemon (see
+  ``envs/polaris-stream.md`` §4). Not pthread-safe — see below.
+
+Why mofka mode is non-trivial. mochi-mofka uses Argobots under thallium: every
+Driver/topic/producer/consumer call must come from the Python thread that
+constructed the Driver, or it aborts with ``ABT_ERR_INV_XSTREAM`` (or deadlocks
+silently inside thallium). The implementation addresses this with four
+cooperating pieces:
+
+1. A dedicated ``_MofkaDispatcher`` thread owns the Driver, topics, producers,
+   and consumers. Colmena's ~11 MOFAThinker agent threads plus the parsl-forked
+   task server funnel every push/pull through a ``queue.Queue``.
+2. ``os.register_at_fork(after_in_child=…)`` drops the inherited dispatcher in
+   the child so each process builds its own Argobots state post-fork.
+   Dispatcher construction is also deferred to first use for the same reason.
+3. ``_get_message(timeout=None)`` polls forever (1 s granularity). Colmena's
+   ``BaseTaskServer.listen_and_launch`` interprets ``TimeoutException`` from
+   ``get_task(None)`` as a kill signal, so a hard budget on ``None`` would shut
+   the task server down after one task.
+4. The mofka send path skips ``producer.flush()`` (mofka 0.8.2's
+   ``flush().wait()`` always blocks the full timeout even with nothing
+   batched). ``push().wait()`` returning means the broker acked. The
+   files/octopus paths keep ``flush()`` because they need it for persistence.
+
+Bedrock must use a TCP-class transport (``ofi+tcp://<ip>``) — with ``na+sm``,
+the parsl-forked child contends with the parent on a ``/dev/shm`` segment
+keyed by margo address and the rebuilt Driver hangs. The launcher scripts
+([../run-mofa-stream-common.sh](../run-mofa-stream-common.sh)) handle this.
+
+Run as an end-to-end Colmena round-trip. For mofka, first start bedrock
+(see ``envs/polaris-stream.md`` §4) and export ``MOFKA_GROUP_FILE``:
+
+    ./start-bedrock.sh /tmp/mofka-test
+    export MOFKA_GROUP_FILE=/tmp/mofka-test/mofka.flock.json
 
     # mofka — LD_PRELOAD pulls in lmdb/leveldb that libyokan-server.so dlopens.
     P=~/conda-envs/mofa-stream/lib
-    LD_PRELOAD="$P/liblmdb.so:$P/libleveldb.so" LD_LIBRARY_PATH=$P \
-        ~/conda-envs/mofa-stream/bin/python -u mofa/diaspora.py mofka \
-            --group-file /tmp/mofka-test/mofka.flock.json
+    LD_PRELOAD="$P/liblmdb.so:$P/libleveldb.so" LD_LIBRARY_PATH=$P \\
+        ~/conda-envs/mofa-stream/bin/python -u mofa/diaspora.py mofka \\
+            --group-file "$MOFKA_GROUP_FILE"
 
     # octopus — no LD_PRELOAD needed.
     ~/conda-envs/mofa-stream/bin/python -u mofa/diaspora.py octopus
 
-On many-core shared hosts (e.g. a 256-core node), cap BLAS workers before
-running — otherwise numpy auto-spawns one thread per core on import and
-starves librdkafka's broker threads ("Unable to create broker thread"):
+On many-core shared hosts, cap BLAS workers first — otherwise numpy starves
+librdkafka's broker threads ("Unable to create broker thread"):
 
     OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 <command above>
 """
@@ -31,7 +63,7 @@ import threading
 import time
 from typing import Collection, Dict, Optional, Tuple, Union, Literal, Any
 
-from colmena.exceptions import TimeoutException
+from colmena.exceptions import TimeoutException, KillSignalException
 from colmena.models import SerializationMethod
 from colmena.queue.base import ColmenaQueues
 from diaspora_stream.api import Driver
@@ -47,40 +79,18 @@ def value_deserializer(x):
     return json.loads(x.decode("utf-8"))
 
 
-def _error_if_unconnected(f):
-    def wrapper(queue: 'DiasporaQueues', *args, **kwargs) -> Any:
-        # Lazy reconnect: the queues object loses its driver after a fork
-        # (see _on_fork) so the first call in a child has to re-establish
-        # the connection. Failing here just means connect() was skipped,
-        # which is fine — the child reopens its own Driver on demand.
-        if not queue.is_connected:
-            queue.connect()
-        return f(queue, *args, **kwargs)
-
-    return wrapper
-
-
 # Sentinel for graceful dispatcher shutdown.
 _DISPATCHER_STOP = object()
 
 
 class _MofkaDispatcher:
-    """A thread that owns the mofka Driver, its topics, producers and
-    consumers, and serves push/pull requests from any caller thread.
+    """Thread that owns the mofka Driver, topics, producers, and consumers,
+    and serves push/pull requests from any caller thread.
 
-    Mochi-mofka uses Argobots underneath; calling into thallium/margo from a
-    pthread that was not the one which initialised Argobots fails with
-    ``ABT_ERR_INV_XSTREAM`` (the thread is not a registered execution
-    stream). Whichever Python thread constructs ``Driver(backend="mofka")``
-    becomes the registered ES, so all subsequent Driver/topic/producer/
-    consumer calls have to happen on that same thread. Colmena's
-    MOFAThinker spawns ~11 agent threads that all need to talk to the
-    queues, so we run the Driver on a dedicated dispatcher thread and
-    funnel every operation through ``_req_queue``.
-
-    Each "recv" call reuses a per-consumer pending FutureEvent across
-    short-timeout waits so we get the same poll semantics as the original
-    single-process loop in `_get_message` — pull() once, wait() many.
+    See the module docstring for why mofka calls must all funnel through one
+    thread (Argobots/thallium ES affinity). Each "recv" reuses a per-consumer
+    pending FutureEvent across short-timeout waits — pull() once, wait() many
+    — matching the single-process poll loop.
     """
 
     def __init__(self, queue_names, group_file, partition_rank):
@@ -151,12 +161,9 @@ class _MofkaDispatcher:
                         t["producer"] = t["topic"].producer(
                             f"producer-{qname}"
                         )
-                    # push().wait() returns as soon as the event is
-                    # accepted by the broker. mofka's flush().wait()
-                    # ALWAYS blocks the full timeout even with nothing
-                    # batched, so skip it — the upstream
-                    # test_concurrent_producer_consumer.py also pushes
-                    # without a per-message flush.
+                    # push().wait() = broker ack; flush() is skipped (see
+                    # module docstring: mofka 0.8.2 flush().wait() blocks
+                    # the full timeout even when nothing is batched).
                     t["producer"].push(payload).wait(timeout_ms=10000)
                     fut.put((True, None))
                 elif op == "recv":
@@ -261,46 +268,22 @@ class DiasporaQueues(ColmenaQueues):
         # self.topics is handled in super
         self.prefix = prefix
 
-        # State for the mofka dispatcher path.
         self._dispatcher: Optional[_MofkaDispatcher] = None
-
-        # State for the non-mofka path: a single driver + per-queue producer
-        # /consumer cache (no concurrency hazards because diaspora-stream's
-        # file backend and librdkafka are both pthread-safe).
         self.driver = None
         self.opened_topics: Dict[str, Dict[str, Any]] = {}
-        self._driver_lock = threading.RLock()
+        self._driver_lock = threading.Lock()
         # Guards lazy dispatcher startup so two worker threads can race
         # into the first queue op without spawning duplicate dispatchers.
         self._connect_lock = threading.Lock()
 
-        # For mofka we defer connect() to the first queue operation. The
-        # dispatcher thread that owns the Driver initialises Argobots /
-        # margo state on the thread that constructed the Driver; if that
-        # happens in the parent before colmena's ParslTaskServer fork()s,
-        # the child inherits a half-finalised Argobots context (the
-        # dispatcher pthread is gone but its C state lingers) and a
-        # fresh Driver in the child hangs. Building the dispatcher on
-        # demand AFTER the fork keeps each process's Argobots state
-        # entirely its own. The non-mofka backends are pthread-safe so
-        # eager connect is fine.
+        # Defer mofka connect() so Argobots state is built post-fork by the
+        # parsl child (see module docstring). Non-mofka backends are
+        # pthread-safe and can connect eagerly.
         if self.stream_engine != "mofka":
             self.connect()
 
-        # Fork safety. Colmena's ParslTaskServer runs as a
-        # multiprocessing.Process which fork()s the parent — the child
-        # inherits a mochi Driver carrying margo threads + per-process
-        # state that's only valid in the parent. Reads in the child
-        # surface as "Could not parse JSON: empty input". We drop the
-        # inherited Driver (and dispatcher thread) in the child and let
-        # _error_if_unconnected rebuild it on first use. With na+sm
-        # transport, the rebuilt Driver still deadlocks because parent +
-        # child contend on a /dev/shm region keyed by margo address — so
-        # mofka deployments using na+sm are still single-process-only.
-        # For multi-process use (this workflow), bedrock must use a
-        # TCP-class transport like ofi+tcp://<ip> so parent and child get
-        # distinct sockets; the launcher scripts pick that automatically.
-        # See envs/polaris-stream.md §4 and §8.
+        # Drop the inherited Driver/dispatcher after fork so each process
+        # rebuilds its own Argobots state (see module docstring).
         os.register_at_fork(after_in_child=self._on_fork)
 
     # ------------------------------------------------------------------ helpers
@@ -317,50 +300,44 @@ class DiasporaQueues(ColmenaQueues):
     # ------------------------------------------------------------------ fork
 
     def _on_fork(self):
-        # The dispatcher thread does not survive fork (fork copies only the
-        # calling thread). Drop it and let lazy connect() respawn one in the
-        # child the first time someone calls into the queue.
+        # fork() copies only the calling thread, so the dispatcher pthread is
+        # gone in the child. Reset all driver state and let lazy connect()
+        # rebuild on first use.
         self._dispatcher = None
         self.driver = None
         self.opened_topics = {}
-        self._driver_lock = threading.RLock()
+        self._driver_lock = threading.Lock()
         self._connect_lock = threading.Lock()
 
     # ------------------------------------------------------------------ pickle
 
-    def __setstate__(self, state):
-        super().__setstate__(state)
-
-        if self.driver == 'connected' or state.get('_dispatcher') == 'connected':
-            self.driver = None
-            self._dispatcher = None
-            self.opened_topics = {}
-            self.connect()
+    _UNPICKLABLE = ('driver', '_dispatcher', 'opened_topics',
+                    '_driver_lock', '_connect_lock')
 
     def __getstate__(self):
         state = super().__getstate__()
-        if self.is_connected:
-            if self.stream_engine == "mofka":
-                state['_dispatcher'] = 'connected'
-                state['driver'] = None
-                state['opened_topics'] = {}
-            else:
-                state['driver'] = 'connected'
-                state['opened_topics'] = {
-                    queue: {k: 'connected' for k in entry}
-                    for queue, entry in self.opened_topics.items()
-                }
+        state['_was_connected'] = self.is_connected
+        for k in self._UNPICKLABLE:
+            state.pop(k, None)
         return state
+
+    def __setstate__(self, state):
+        was_connected = state.pop('_was_connected', False)
+        super().__setstate__(state)
+        self._dispatcher = None
+        self.driver = None
+        self.opened_topics = {}
+        self._driver_lock = threading.Lock()
+        self._connect_lock = threading.Lock()
+        if was_connected:
+            self.connect()
 
     # ------------------------------------------------------------------ connect
 
     def connect(self):
-        """Connect to the Diaspora Stream driver.
-
-        For mofka, starts the dedicated dispatcher thread which owns the
-        Driver and pre-creates every expected topic. For files/octopus,
-        opens a Driver on the calling thread and leaves topic creation
-        lazy (the existing code path)."""
+        """For mofka, start the dispatcher thread (owns the Driver and
+        pre-creates every expected topic). For files/octopus, open a Driver
+        on the calling thread; topic creation is lazy."""
         if self.stream_engine == "mofka":
             with self._connect_lock:
                 if self._dispatcher is not None and self._dispatcher.alive:
@@ -374,16 +351,6 @@ class DiasporaQueues(ColmenaQueues):
 
         if not self.driver:
             self.driver = Driver(backend=self.stream_engine, options=self.driver_config)
-
-            for queue in self.opened_topics.keys():
-                if 'topic' in self.opened_topics[queue]:
-                    if self.opened_topics[queue]['topic'] == "connected":
-                        self.opened_topics[queue]['topic'] = self.driver.open_topic(queue)
-
-                    if 'producer' in self.opened_topics[queue] and self.opened_topics[queue]['producer'] == "connected":
-                        self.opened_topics[queue]['producer'] = self.opened_topics[queue]['topic'].producer(f'producer-{queue}')
-                    if 'consumer' in self.opened_topics[queue] and self.opened_topics[queue]['consumer'] == "connected":
-                        self.opened_topics[queue]['consumer'] = self.opened_topics[queue]['topic'].consumer(f'consumer-{queue}')
 
     def disconnect(self):
         """Disconnect from the server.
@@ -444,72 +411,62 @@ class DiasporaQueues(ColmenaQueues):
 
         producer = self.get_or_create_queue(queue, "producer")
         producer.push(message).wait(timeout_ms=10000)
-        # The mofka path skips flush() because mofka 0.8.2's
-        # flush().wait() always blocks the full timeout. The files /
-        # octopus backends need flush() to persist the message.
+        # files/octopus need flush() for persistence; the mofka path skips it
+        # (see module docstring).
         producer.flush().wait(timeout_ms=10000)
 
     def _get_message(self, queue, timeout: float = None):
         if not self.is_connected:
             self.connect()
-        # timeout=None means "block until a message arrives" (colmena
-        # BaseTaskServer constructs without a timeout arg → listen_and_launch
-        # calls get_task(None) and expects to block forever; raising
-        # TimeoutException there is interpreted as a kill signal and shuts
-        # the server down). Finite timeout is treated as a hard deadline.
+        # timeout=None means "block forever" — colmena's BaseTaskServer treats
+        # TimeoutException from get_task(None) as a kill signal (see module
+        # docstring). Finite timeout is a hard deadline.
         budget = None if timeout is None else max(1.0, float(timeout))
+        per_poll_ms = 1000
 
         if self.stream_engine == "mofka":
-            # Per-poll dispatcher round-trip kept small so concurrent
-            # consumers do not head-of-line-block one another. 1s is enough
-            # granularity for both infinite-wait and finite-deadline callers.
-            per_poll_ms = 1000
-            start = time.time()
-            while True:
-                md = self._dispatcher.submit("recv", queue, per_poll_ms)
-                if md is not None:
-                    return md
-                if budget is not None and time.time() - start > budget:
-                    raise TimeoutException(
-                        f'Consumer {queue} timed out waiting for message.'
-                    )
+            poll = lambda: self._dispatcher.submit("recv", queue, per_poll_ms)
+        else:
+            consumer = self.get_or_create_queue(queue, "consumer")
+            future = consumer.pull()
 
-        consumer = self.get_or_create_queue(queue, "consumer")
-        future = consumer.pull()
-        start = time.time()
-        per_poll_ms = 1000
-        while True:
-            event = future.wait(timeout_ms=per_poll_ms)
-            if event is not None:
+            def poll():
+                event = future.wait(timeout_ms=per_poll_ms)
+                if event is None:
+                    return None
                 event.acknowledge()
                 return event.metadata
+
+        start = time.time()
+        while True:
+            md = poll()
+            if md is not None:
+                return md
             if budget is not None and time.time() - start > budget:
                 raise TimeoutException(
                     f'Consumer {queue} timed out waiting for message.'
                 )
 
-    @_error_if_unconnected
     def _send_request(self, message: str, topic: str):
         queue = f"{self.prefix}_requests"
         event = {"message": message, "topic": topic}
         self._send_message(event, queue)
 
-    @_error_if_unconnected
     def _get_request(self, timeout: float = None) -> Tuple[str, str]:
         queue = f'{self.prefix}_requests'
         md = self._get_message(queue, timeout)
-        topic = md["topic"]
-        request = md["message"]
-        return topic, request
+        # send_kill_signal() sends the literal string "null"; honour the
+        # ColmenaQueues contract and raise so the task server stops cleanly
+        # instead of trying to validate "null" as a Result (which crashes it
+        # with a pydantic ValidationError at shutdown).
+        if md["message"] == "null":
+            raise KillSignalException()
+        return md["topic"], md["message"]
 
-
-    @_error_if_unconnected
     def _send_result(self, message: str, topic: str):
         queue = f'{self.prefix}_{topic}_result'
-        event = { "message": message }
-        self._send_message(event, queue)
+        self._send_message({"message": message}, queue)
 
-    @_error_if_unconnected
     def _get_result(self, topic: str, timeout: int = None) -> str:
         queue = f'{self.prefix}_{topic}_result'
         md = self._get_message(queue, timeout)

@@ -12,8 +12,6 @@ import json
 import os
 import sys
 
-from colmena.queue.redis import RedisQueues
-
 from proxystore.connectors.redis import RedisConnector
 from proxystore.store import Store, register_store
 from pymongo import MongoClient
@@ -130,13 +128,6 @@ if __name__ == "__main__":
         stream_conf=stream_conf,
     )
 
-    # queues = RedisQueues(
-    #     hostname=args.redis_host,
-    #     topics=['generation', 'lammps', 'cp2k', 'training', 'assembly'],
-    #     proxystore_name='redis',
-    #     proxystore_threshold=args.proxy_threshold,
-    # )
-
     # Load the ligand descriptions
     templates = []
     for path in args.ligand_templates:
@@ -164,13 +155,15 @@ if __name__ == "__main__":
     # Pinning to a small CPU set shrinks the per-pool worker counts so
     # the workflow fits inside Polaris's 256-PID login-node cgroup cap
     # (compute-node cgroups are larger but the same knob is still useful
-    # because the pools default to dozens of idle threads). ttlMonitor is
-    # disabled because our runs are ephemeral. Override the CPU set with
+    # because the pools default to dozens of idle threads). ttlMonitor and
+    # FTDC (diagnostic data collection) are disabled because our runs are
+    # ephemeral and each spawns background threads. Override the CPU set with
     # `MONGO_CPU_SET=0-3 …` if you need a busier mongod.
     mongo_cpus = os.environ.get('MONGO_CPU_SET', '0-1')
     mongo_proc = Popen(
         f'taskset -c {mongo_cpus} mongod --wiredTigerCacheSizeGB 4 '
         f'--setParameter ttlMonitorEnabled=false '
+        f'--setParameter diagnosticDataCollectionEnabled=false '
         f'--dbpath {mongo_dir.absolute()} '
         f'--logpath {(run_dir / "mongo.log").absolute()}'.split(),
         stderr=(run_dir / 'mongo.err').open('w')

@@ -1,4 +1,5 @@
 """Configuring a particular HPC resource"""
+import os
 from functools import cached_property
 from subprocess import Popen
 from typing import Literal
@@ -172,11 +173,15 @@ class LocalConfig(HPCConfig):
     lammps_cmd: tuple[str, ...] = {}
     raspa_cmd: tuple[str, ...] = {}
 
-    lammps_executors: list[str] = ['sim']
-    inference_executors: list[str] = ['ai']
-    train_executors: list[str] = ['ai']
-    helper_executors: list[str] = ['helper']
-    raspa_executors: list[str] = ['ai']
+    # One executor ('htex') runs every task type. The login node's 256-PID
+    # cgroup cap can't fit three separate HighThroughputExecutors (each adds an
+    # interchange + a multiprocessing-manager stack); a single pool with
+    # num_workers slots keeps the pipeline concurrent within one process tree.
+    lammps_executors: Literal['all'] | list[str] = 'all'
+    inference_executors: Literal['all'] | list[str] = 'all'
+    train_executors: Literal['all'] | list[str] = 'all'
+    helper_executors: Literal['all'] | list[str] = 'all'
+    raspa_executors: Literal['all'] | list[str] = 'all'
 
     @computed_field
     @property
@@ -206,12 +211,16 @@ class LocalConfig(HPCConfig):
         )
 
     def make_parsl_config(self) -> Config:
+        # Single executor — see the *_executors comment above. Folding three
+        # pools into one keeps the login-node smoke under the 256-PID cap while
+        # leaving enough workers for generation, assembly and simulation to run
+        # concurrently. MOFA_LOCAL_MAX_WORKERS dials the worker count down
+        # further when the login-node cgroup is already crowded (other sessions
+        # eat into the 256 PIDs); defaults to num_workers.
+        max_workers = int(os.environ.get('MOFA_LOCAL_MAX_WORKERS', self.num_workers))
         return Config(
             executors=[
-                HighThroughputExecutor(label='helper', max_workers_per_node=1),
-                HighThroughputExecutor(label='ai', max_workers_per_node=1),
-                HighThroughputExecutor(label='sim', max_workers_per_node=1),
-                
+                HighThroughputExecutor(label='htex', max_workers_per_node=max_workers),
             ],
             run_dir=str(self.run_dir / 'runinfo')
         )
