@@ -6,7 +6,7 @@ Supports three backends via ``stream_engine``:
 - ``octopus`` — AWS MSK Kafka via Globus tokens at ``~/.diaspora/storage.db``;
   pthread-safe through librdkafka.
 - ``mofka`` — mochi-mofka via a local bedrock daemon (see
-  ``envs/polaris-stream.md`` §4). Not pthread-safe — see below.
+  ``envs/polaris-stream.md`` §2). Not pthread-safe — see below.
 
 Why mofka mode is non-trivial. mochi-mofka uses Argobots under thallium: every
 Driver/topic/producer/consumer call must come from the Python thread that
@@ -35,7 +35,7 @@ keyed by margo address and the rebuilt Driver hangs. The launcher scripts
 ([../run-mofa-stream-common.sh](../run-mofa-stream-common.sh)) handle this.
 
 Run as an end-to-end Colmena round-trip. For mofka, first start bedrock
-(see ``envs/polaris-stream.md`` §4) and export ``MOFKA_GROUP_FILE``:
+(see ``envs/polaris-stream.md`` §2) and export ``MOFKA_GROUP_FILE``:
 
     ./start-bedrock.sh /tmp/mofka-test
     export MOFKA_GROUP_FILE=/tmp/mofka-test/mofka.flock.json
@@ -55,7 +55,6 @@ librdkafka's broker threads ("Unable to create broker thread"):
     OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 <command above>
 """
 
-import json
 import logging
 import os
 import queue as _queue
@@ -69,14 +68,6 @@ from colmena.queue.base import ColmenaQueues
 from diaspora_stream.api import Driver
 
 logger = logging.getLogger(__name__)
-
-
-def value_serializer(v):
-    return json.dumps(v).encode("utf-8")
-
-
-def value_deserializer(x):
-    return json.loads(x.decode("utf-8"))
 
 
 # Sentinel for graceful dispatcher shutdown.

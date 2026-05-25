@@ -89,8 +89,8 @@ if __name__ == "__main__":
     group.add_argument('--proxy-threshold', default=10000, type=int, help='Size threshold to use proxystore for data (bytes)')
     group.add_argument('--stream-engine', default='files', choices=['files', 'mofka', 'octopus'],
                        help='DiasporaQueues backend. "files" needs no setup; "mofka" needs --mofka-group-file '
-                            'pointing at a bedrock daemon (see envs/polaris-stream.md §4); "octopus" needs '
-                            'cached Globus tokens (see envs/polaris-stream.md §5).')
+                            'pointing at a bedrock daemon (see envs/polaris-stream.md §2); "octopus" needs '
+                            'cached Globus tokens (see envs/polaris-stream.md §2).')
     group.add_argument('--mofka-group-file', default=None,
                        help='Path to mofka.flock.json — required when --stream-engine=mofka.')
 

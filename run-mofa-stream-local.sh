@@ -1,9 +1,9 @@
 #!/bin/bash
 # Smoke-run run_parallel_workflow.py on the Polaris login node.
-# See envs/polaris-stream.md §8 for backend selection and the launcher matrix.
+# See envs/polaris-stream.md §4 for backend selection and the launcher matrix.
 # Backends: STREAM_ENGINE in {files (default), mofka, octopus}.
 # mofka: set MOFKA_GROUP_FILE to reuse a bedrock started by start-bedrock.sh
-# (§4); otherwise the common helper invokes start-bedrock.sh itself.
+# (§2); otherwise the common helper invokes start-bedrock.sh itself.
 
 ENV=$HOME/conda-envs/mofa-stream
 MONGO_ENV=$HOME/conda-envs/mongo

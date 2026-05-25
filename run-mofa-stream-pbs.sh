@@ -9,8 +9,8 @@
 # Compute-node MOFA smoke run.  Submit: qsub run-mofa-stream-pbs.sh
 # Backend: pass via `qsub -v PBS_STREAM_ENGINE={mofka,octopus}`. PBS_STREAM_ENGINE
 # is read first because `bash -le` re-sources .bash_profile after PBS sets -v
-# vars, which would otherwise clobber STREAM_ENGINE. See polaris-stream.md §8.
-# mofka: the common helper invokes start-bedrock.sh (§4) on the compute node
+# vars, which would otherwise clobber STREAM_ENGINE. See polaris-stream.md §4.
+# mofka: the common helper invokes start-bedrock.sh (§2) on the compute node
 # unless MOFKA_GROUP_FILE is already set.
 
 ENV=$HOME/conda-envs/mofa-stream

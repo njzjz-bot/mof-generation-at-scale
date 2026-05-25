@@ -1,7 +1,7 @@
 # Shared body sourced by run-mofa-stream-{local,pbs}.sh.
 # Wrapper must define: ENV, MONGO_ENV, WORKDIR, STREAM_ENGINE,
 # MONGO_CPU_SET, SIMULATION_BUDGET. MOFKA_GROUP_FILE is optional.
-# See envs/polaris-stream.md §8 for backend selection and launcher matrix.
+# See envs/polaris-stream.md §4 for backend selection and launcher matrix.
 
 set -euo pipefail
 
@@ -51,7 +51,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Auto-spawn bedrock for mofka mode via start-bedrock.sh (the same helper §4
+# Auto-spawn bedrock for mofka mode via start-bedrock.sh (the same helper §2
 # of envs/polaris-stream.md documents). Set MOFKA_GROUP_FILE beforehand to
 # reuse an externally-started bedrock and skip this block.
 if [[ "$STREAM_ENGINE" == "mofka" && -z "$MOFKA_GROUP_FILE" ]]; then

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start a local Mofka bedrock daemon. Single source of truth for how to
-# spawn bedrock — used by §4 of envs/polaris-stream.md (manual setup) and
+# spawn bedrock — used by §2 of envs/polaris-stream.md (manual setup) and
 # by run-mofa-stream-{local,pbs}.sh (auto-spawn).
 #
 # Usage: ./start-bedrock.sh [WORKDIR]
@@ -21,7 +21,7 @@ ENV=${ENV:-$HOME/conda-envs/mofa-stream}
 P=$ENV/lib
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-# libyokan-server.so dlopens lmdb/leveldb — see polaris-stream.md §0.
+# libyokan-server.so dlopens lmdb/leveldb — see polaris-stream.md §6.
 export LD_PRELOAD="$P/liblmdb.so:$P/libleveldb.so${LD_PRELOAD:+:$LD_PRELOAD}"
 export LD_LIBRARY_PATH="$P${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$ENV/bin:$PATH"
