@@ -10,8 +10,9 @@ from more_itertools import batched
 from pydantic import BaseModel, Field, computed_field
 from parsl import HighThroughputExecutor
 from parsl import Config
-from parsl.launchers import WrappedLauncher, SimpleLauncher
-from parsl.providers import LocalProvider
+from parsl.addresses import address_by_hostname
+from parsl.launchers import WrappedLauncher, SimpleLauncher, MpiExecLauncher
+from parsl.providers import LocalProvider, PBSProProvider
 
 from mofa.simulation.dft.base import BaseDFTRunner
 from mofa.simulation.raspa.base import BaseRaspaRunner
@@ -234,6 +235,121 @@ class LocalXYConfig(LocalConfig):
     @computed_field()
     def dft_cmd(self) -> str:
         return "OMP_NUM_THREADS=1 mpiexec -np 8 /home/xyan11/software/cp2k-v2024.1/exe/local/cp2k_shell.psmp"
+
+
+class PolarisStreamConfig(LocalConfig):
+    """Login-node controller + compute workers via PBSProProvider (diaspora-stream).
+
+    ``run_parallel_workflow.py`` runs on the Polaris **login node** so the
+    DiasporaQueues backend client stays on a host with connectivity (octopus ->
+    AWS MSK, or the local mofka bedrock). Parsl submits its own PBS job; the HTEx
+    interchange stays on the login node and the compute workers connect back over
+    the internal network. Two executors split the work by who touches the queue:
+
+    - ``login`` (LocalProvider): only the DiffLinker generator. It is a streaming
+      ``PythonGeneratorMethod`` whose body runs on the worker and calls
+      ``streaming_queue.send_result()`` directly, so it MUST sit where it can
+      reach the backend. Runs on the login-node CPU.
+    - ``compute`` (PBSProProvider): MD / DFT / RASPA / ligands / assembly /
+      training. These are regular methods -- the worker returns the Result over
+      the Parsl interchange (internal TCP) and the **login** task server is what
+      publishes it to the queue (see ``colmena.task_server.base.perform_callback``),
+      so no compute process ever opens a backend connection.
+
+    PBS submission, the worker conda env and the interchange address come from the
+    environment (set by ``run-mofa-stream-pbs.sh``) so one class serves any
+    account/queue/walltime without edits.
+    """
+
+    torch_device: str = 'cpu'  # generation runs on the login node, which has no GPU
+
+    inference_executors: list[str] = ['login']
+    train_executors: list[str] = ['compute']
+    lammps_executors: list[str] = ['compute']
+    dft_executors: list[str] = ['compute']
+    raspa_executors: list[str] = ['compute']
+    helper_executors: list[str] = ['compute']
+
+    @computed_field
+    @property
+    def dft_cmd(self) -> str:
+        # Single-node CP2K on the compute block (no multi-node hostfile needed).
+        return ('mpiexec -n 4 --ppn 4 --cpu-bind depth --depth 8 -env OMP_NUM_THREADS=8 '
+                '/lus/eagle/projects/MOFA/lward/cp2k-2025.1/set_affinity_gpu_polaris.sh '
+                '/lus/eagle/projects/MOFA/lward/cp2k-2025.1/exe/local_cuda/cp2k_shell.psmp')
+
+    @property
+    def number_inf_workers(self) -> int:
+        return 1
+
+    @property
+    def num_lammps_workers(self) -> int:
+        return 4
+
+    @property
+    def num_cp2k_workers(self) -> int:
+        return 1
+
+    def make_parsl_config(self) -> Config:
+        account = os.environ.get('MOFA_PBS_ACCOUNT', 'Diaspora')
+        queue = os.environ.get('MOFA_PBS_QUEUE', 'debug')
+        walltime = os.environ.get('MOFA_PBS_WALLTIME', '0:30:00')
+        filesystems = os.environ.get('MOFA_PBS_FILESYSTEMS', 'home:eagle:grand')
+        select_options = os.environ.get('MOFA_PBS_SELECT', 'ngpus=4')
+        nodes_per_block = int(os.environ.get('MOFA_PBS_NODES', '1'))
+        env_path = os.environ.get('MOFA_WORKER_ENV', str(Path.home() / 'conda-envs' / 'mofa-stream'))
+        workdir = os.environ.get('MOFA_WORKER_WORKDIR', os.getcwd())
+        # Address compute workers dial to reach the login-node interchange.
+        address = os.environ.get('MOFA_INTERCHANGE_ADDRESS') or address_by_hostname()
+
+        worker_init = '\n'.join([
+            f'export PATH={env_path}/bin:$PATH',
+            # The conda env ships mpiexec -> mpiexec.hydra (MPICH), which does not
+            # understand Polaris's --cpu-bind/--ppn/--depth flags. Put Cray PALS
+            # mpiexec ahead of it so Parsl's MpiExecLauncher works on the block.
+            'CRAY_MPI=$(ls -d /opt/cray/pals/*/bin/mpiexec 2>/dev/null | tail -1); '
+            '[ -n "$CRAY_MPI" ] && export PATH=$(dirname "$CRAY_MPI"):$PATH',
+            'export OMP_NUM_THREADS=8',
+            # Parsl's worker pool opens an AF_UNIX socket for its multiprocessing
+            # manager; the compute node's default temp dir makes that path exceed
+            # the ~108-char AF_UNIX limit ("path too long"). Pin a short TMPDIR.
+            'export TMPDIR=/tmp',
+            f'cd {workdir}',
+            'which python; which mpiexec',
+            'hostname',
+        ])
+
+        return Config(
+            executors=[
+                HighThroughputExecutor(
+                    label='login',
+                    max_workers_per_node=1,
+                    provider=LocalProvider(min_blocks=1, max_blocks=1),
+                ),
+                HighThroughputExecutor(
+                    label='compute',
+                    address=address,
+                    max_workers_per_node=4,
+                    available_accelerators=4,
+                    cpu_affinity='block-reverse',
+                    provider=PBSProProvider(
+                        launcher=MpiExecLauncher(bind_cmd='--cpu-bind', overrides='--depth=64 --ppn 1'),
+                        account=account,
+                        queue=queue,
+                        select_options=select_options,
+                        scheduler_options=f'#PBS -l filesystems={filesystems}',
+                        worker_init=worker_init,
+                        nodes_per_block=nodes_per_block,
+                        init_blocks=1,
+                        min_blocks=0,
+                        max_blocks=1,
+                        cpus_per_node=32,
+                        walltime=walltime,
+                    ),
+                ),
+            ],
+            run_dir=str(self.run_dir / 'runinfo'),
+        )
 
 
 class SingleJobHPCConfig(HPCConfig):

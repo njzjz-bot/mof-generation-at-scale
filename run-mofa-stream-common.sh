@@ -7,6 +7,11 @@ set -euo pipefail
 
 P=$ENV/lib
 MOFKA_GROUP_FILE=${MOFKA_GROUP_FILE:-}
+# Parsl/HPC config passed to run_parallel_workflow.py --compute-config:
+#   local                     -> every task on this node (login smoke / single GPU box)
+#   polaris-stream-config.py  -> streaming generator on the login node + a GPU
+#                                compute block via PBSProProvider (PolarisStreamConfig).
+COMPUTE_CONFIG=${COMPUTE_CONFIG:-local}
 # Generation batch size. Small on the login node (CPU DiffLinker is
 # single-threaded under the thread caps below, so 32 samples take minutes);
 # large on the GPU compute node. Wrappers set these.
@@ -17,6 +22,14 @@ GEN_BATCH_SIZE=${GEN_BATCH_SIZE:-4}
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
        NUMEXPR_NUM_THREADS=1 GOTO_NUM_THREADS=1 BLIS_NUM_THREADS=1 \
        OPENBLAS_MAIN_FREE=1
+
+# Polaris login nodes set an enormous default thread stack (ulimit -s ~300 MB).
+# librdkafka (the octopus backend) spawns one broker thread per connection using
+# that default stack, so a burst of them exhausts memory and pthread_create
+# fails with EAGAIN ("Unable to create broker thread" -> C++ throw -> segfault),
+# even with plenty of PID headroom. Cap the stack at the normal 8 MB so many
+# threads fit. Harmless for torch/numpy/mofka (8 MB is the usual Linux default).
+ulimit -Ss 8192 2>/dev/null || true
 
 export MONGO_CPU_SET
 export LD_PRELOAD="$P/liblmdb.so:$P/libleveldb.so"
@@ -88,7 +101,7 @@ python -u run_parallel_workflow.py \
     --gen-batch-size "$GEN_BATCH_SIZE" \
     --simulation-budget "$SIMULATION_BUDGET" \
     --redis-host 127.0.0.1 \
-    --compute-config local \
+    --compute-config "$COMPUTE_CONFIG" \
     --mace-model-path ./input-files/mace/mace-mp0_medium \
     --md-timesteps 500 \
     --dft-opt-steps 2 \
